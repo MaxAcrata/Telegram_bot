@@ -149,6 +149,15 @@ async def _reject_blank_text(update: Update, prompt: str, state):
     PHOTO,
     CONFIRM,
 ) = range(10)
+CREATE_EDIT_SELECT, CREATE_EDIT_VALUE = 10, 11
+
+_CREATE_EDIT_FIELDS = {
+    "📦 Наименование": "name",
+    "🔢 Количество": "quantity",
+    "📏 Единица измерения": "unit",
+    "🏗️ Объект": "object",
+    "📝 Примечание": "notes",
+}
 
 # ===== СОСТОЯНИЯ ЗАВЕРШЕНИЯ ЗАЯВКИ =====
 COMPLETE_SELECT, COMPLETE_COMMENT, COMPLETE_CONFIRM = range(50, 53)
@@ -204,6 +213,7 @@ _CREATE_MEMORY_KEYS = frozenset(
         "photo_file_ids",
         "pending_draft",
         "_saving",
+        "_create_edit_field",
     }
 )
 
@@ -223,6 +233,7 @@ _FLOW_TEMP_KEYS = frozenset(
         "edit_field",
         "edit_fields_order",
         "edit_current_index",
+        "_create_edit_field",
         "delete_request",
         "admin_list_type",
         "admin_rename_old",
@@ -251,6 +262,8 @@ _FLOW_STEPS = {
         NOTES,
         PHOTO,
         CONFIRM,
+        CREATE_EDIT_SELECT,
+        CREATE_EDIT_VALUE,
     },
     "register": {REG_NAME},
     "complete": {COMPLETE_SELECT, COMPLETE_COMMENT, COMPLETE_CONFIRM},
@@ -281,6 +294,8 @@ _TEXT_FLOW_STEPS = {
         NOTES,
         PHOTO,
         CONFIRM,
+        CREATE_EDIT_SELECT,
+        CREATE_EDIT_VALUE,
     },
     "register": {REG_NAME},
     "complete": {COMPLETE_COMMENT},
@@ -1968,8 +1983,94 @@ async def handle_photo_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
         resize_keyboard=True,
     )
 
-    await _safe_reply(update, summary, reply_markup=keyboard, parse_mode="HTML")
-    return CONFIRM
+    result = await _safe_reply(
+        update, summary, reply_markup=keyboard, parse_mode="HTML"
+    )
+    return CONFIRM if result.success else context.user_data.get("_step", PHOTO)
+
+
+async def show_create_edit_fields(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show fields that can be corrected without restarting request creation."""
+    labels = list(_CREATE_EDIT_FIELDS)
+    keyboard = [labels[i : i + 2] for i in range(0, len(labels), 2)]
+    keyboard.append(["✅ К подтверждению", "❌ Отмена"])
+    values = "\n".join(
+        f"{label}: <code>{escape(str(context.user_data.get(field, '') or '—'))}</code>"
+        for label, field in _CREATE_EDIT_FIELDS.items()
+    )
+    result = await _safe_reply(
+        update,
+        f"✏️ <b>Выберите поле для изменения:</b>\n\n{values}",
+        reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True),
+        parse_mode="HTML",
+    )
+    if result.success:
+        context.user_data.pop("_create_edit_field", None)
+        return CREATE_EDIT_SELECT
+    return context.user_data.get("_step", CONFIRM)
+
+
+async def select_create_edit_field(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Ask for a replacement value for the selected draft field."""
+    text = _message_text(update)
+    if text == "✅ К подтверждению":
+        return await handle_photo_done(update, context)
+    field = _CREATE_EDIT_FIELDS.get(text)
+    if field is None:
+        return await show_create_edit_fields(update, context)
+
+    keyboard = []
+    if field in ("unit", "object"):
+        try:
+            choices = get_all_lists().get(field, [])
+        except Exception:
+            logger.warning("Could not load reference list for draft editing")
+            choices = []
+        choices = [value for value in choices if value != "Другое"]
+        keyboard.extend(choices[i : i + 2] for i in range(0, len(choices), 2))
+    if field == "notes":
+        keyboard.append(["🗑 Очистить примечание"])
+    keyboard.append(["⬅️ К выбору поля", "❌ Отмена"])
+    current = escape(str(context.user_data.get(field, "") or "—"))
+    result = await _safe_reply(
+        update,
+        f"✏️ <b>{text}</b>\nТекущее значение: <code>{current}</code>\n\n"
+        "Введите новое значение или выберите его кнопкой:",
+        reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True),
+        parse_mode="HTML",
+    )
+    if result.success:
+        context.user_data["_create_edit_field"] = field
+        return CREATE_EDIT_VALUE
+    return CREATE_EDIT_SELECT
+
+
+async def set_create_edit_value(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Validate and persist only the selected draft field."""
+    text = _message_text(update)
+    if text == "⬅️ К выбору поля":
+        return await show_create_edit_fields(update, context)
+    field = context.user_data.get("_create_edit_field")
+    if field not in _CREATE_EDIT_FIELDS.values():
+        return await show_create_edit_fields(update, context)
+
+    value = truncate_field(text, MAX_FIELD_LENGTH)
+    if field == "quantity":
+        if not validate_quantity(value):
+            await _safe_reply(
+                update, "⚠️ Введите положительное число, например 10 или 2,5."
+            )
+            return CREATE_EDIT_VALUE
+        value = value.replace(",", ".")
+    elif field == "notes" and text == "🗑 Очистить примечание":
+        value = ""
+    elif not is_meaningful_text(value, min_len=1 if field in ("unit", "notes") else 2):
+        await _safe_reply(update, "⚠️ Введите осмысленное значение, не только эмодзи.")
+        return CREATE_EDIT_VALUE
+
+    context.user_data[field] = value
+    _save_draft(update, context)
+    return await show_create_edit_fields(update, context)
 
 
 async def confirm_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2001,15 +2102,7 @@ async def confirm_request(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return PHOTO
 
     if text == "✏️ Исправить":
-        # Возврат к шагу NAME с сохранёнными данными
-        await _safe_reply(
-            update,
-            "✏️ <b>Шаг 1/6:</b> Введите наименование материала или товара "
-            f"(текущее: <code>{escape(context.user_data.get('name', ''))}</code>):",
-            reply_markup=CANCEL_KEYBOARD,
-            parse_mode="HTML",
-        )
-        return NAME
+        return await show_create_edit_fields(update, context)
 
     if text not in ("✅ Подтвердить", "🔄 Повторить"):
         await _safe_reply(
@@ -3893,6 +3986,8 @@ _CREATE_TEXT_HANDLERS = {
     OBJECT_CUSTOM: set_object_custom,
     NOTES: set_notes_and_save,
     CONFIRM: confirm_request,
+    CREATE_EDIT_SELECT: select_create_edit_field,
+    CREATE_EDIT_VALUE: set_create_edit_value,
 }
 
 

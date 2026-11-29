@@ -78,6 +78,55 @@ def make_context(user_data=None):
     return context
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["❌ Отмена", "/start", "📊 Анализ"])
+async def test_leave_draft_correction_clears_selected_field(action):
+    import bot
+
+    context = make_context(
+        {
+            "_flow": "create",
+            "_step": bot.CREATE_EDIT_VALUE,
+            "_create_edit_field": "quantity",
+            "name": "Цемент",
+        }
+    )
+    update = make_update(action)
+    with patch("bot.clear_conversation_state") as clear, patch(
+        "bot.rate_limiter"
+    ) as limiter, patch("bot.analysis_start", new_callable=AsyncMock), patch(
+        "bot.load_conversation_state", return_value=None
+    ):
+        limiter.is_allowed.return_value = True
+        if action == "/start":
+            await start(update, context)
+        else:
+            await route_text(update, context)
+    assert "_create_edit_field" not in context.user_data
+    assert context.user_data.get("_flow") != "create"
+    assert clear.call_count == (1 if action == "❌ Отмена" else 0)
+
+
+@pytest.mark.asyncio
+async def test_draft_correction_back_preserves_value_and_photos():
+    import bot
+
+    context = make_context(
+        {
+            "_flow": "create",
+            "_step": bot.CREATE_EDIT_VALUE,
+            "_create_edit_field": "quantity",
+            "quantity": "10",
+            "photos": ["photo-file-id"],
+        }
+    )
+    await route_text(make_update("⬅️ К выбору поля"), context)
+    assert context.user_data["_step"] == bot.CREATE_EDIT_SELECT
+    assert context.user_data["quantity"] == "10"
+    assert context.user_data["photos"] == ["photo-file-id"]
+    assert "_create_edit_field" not in context.user_data
+
+
 def complete_select_state():
     """Состояние «Завершить заявку» без выбора (COMPLETE_SELECT)."""
     return {

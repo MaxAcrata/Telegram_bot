@@ -26,6 +26,110 @@ from telegram.ext import ConversationHandler
 # ===== Вспомогательные функции =====
 
 
+def correction_draft():
+    return {
+        "name": "Цемент",
+        "quantity": "10",
+        "unit": "кг",
+        "initiator": "Иван",
+        "object": "Склад",
+        "notes": "До обеда",
+        "photos": ["photo-file-id"],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,value,expected",
+    [
+        ("name", "Песок", "Песок"),
+        ("quantity", "2,5", "2.5"),
+        ("unit", "л", "л"),
+        ("object", "Дом", "Дом"),
+        ("notes", "<срочно>", "<срочно>"),
+        ("notes", "🗑 Очистить примечание", ""),
+    ],
+)
+async def test_correct_draft_changes_only_selected_field(field, value, expected):
+    import json
+    import bot
+
+    context = make_context()
+    original = correction_draft()
+    context.user_data.update(original, _create_edit_field=field)
+    with patch("bot.save_conversation_state") as save:
+        result = await bot.set_create_edit_value(make_update(value), context)
+    assert result == bot.CREATE_EDIT_SELECT
+    assert {key: context.user_data[key] for key in original} == {
+        **original,
+        field: expected,
+    }
+    persisted = json.loads(save.call_args.args[1])
+    assert persisted[field] == expected
+    assert "_create_edit_field" not in persisted
+    assert "_create_edit_field" not in context.user_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["0", "-1", "NaN", "inf", "текст"])
+async def test_correct_draft_rejects_invalid_quantity(value):
+    import bot
+
+    context = make_context()
+    context.user_data.update(correction_draft(), _create_edit_field="quantity")
+    with patch("bot.save_conversation_state") as save:
+        result = await bot.set_create_edit_value(make_update(value), context)
+    assert result == bot.CREATE_EDIT_VALUE
+    assert context.user_data["quantity"] == "10"
+    save.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_correction_cannot_change_initiator():
+    import bot
+
+    context = make_context()
+    context.user_data.update(correction_draft())
+    update = make_update("👤 Инициатор")
+    result = await bot.select_create_edit_field(update, context)
+    assert result == bot.CREATE_EDIT_SELECT
+    markup = update.message.reply_text.call_args.kwargs["reply_markup"]
+    assert "👤 Инициатор" not in [
+        button.text for row in markup.keyboard for button in row
+    ]
+    assert "_create_edit_field" not in context.user_data
+
+    # A field selected before the update cannot change the initiator either.
+    context.user_data["_create_edit_field"] = "initiator"
+    with patch("bot.save_conversation_state") as save:
+        result = await bot.set_create_edit_value(make_update("Пётр"), context)
+    assert result == bot.CREATE_EDIT_SELECT
+    assert context.user_data["initiator"] == "Иван"
+    save.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_correction_does_not_advance_when_prompt_delivery_fails():
+    import bot
+
+    context = make_context()
+    context.user_data.update(correction_draft(), _step=CONFIRM)
+    with patch("bot._safe_reply", new_callable=AsyncMock) as reply:
+        reply.return_value = bot.TelegramCallResult(False, False, None, None)
+        result = await confirm_request(make_update("✏️ Исправить"), context)
+    assert result == CONFIRM
+    context.user_data["_step"] = bot.CREATE_EDIT_SELECT
+    with patch("bot._safe_reply", new_callable=AsyncMock) as reply, patch(
+        "bot.get_all_lists", return_value={}
+    ):
+        reply.return_value = bot.TelegramCallResult(False, False, None, None)
+        result = await bot.select_create_edit_field(
+            make_update("🔢 Количество"), context
+        )
+    assert result == bot.CREATE_EDIT_SELECT
+    assert "_create_edit_field" not in context.user_data
+
+
 def make_update(text: str = None, user_id: int = 123, first_name: str = "Тест"):
     """Создаёт мок Update"""
     update = MagicMock()

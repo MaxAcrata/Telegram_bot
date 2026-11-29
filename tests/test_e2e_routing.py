@@ -204,10 +204,28 @@ async def test_full_create_flow_via_process_update():
                 await app.process_update(send(text))
                 assert app.user_data[123]["_step"] == expected_step, text
 
+            # Correction changes one chosen field and returns to confirmation.
+            for text, expected_step in [
+                ("✏️ Исправить", bot_module.CREATE_EDIT_SELECT),
+                ("🔢 Количество", bot_module.CREATE_EDIT_VALUE),
+                ("2,5", bot_module.CREATE_EDIT_SELECT),
+                ("📝 Примечание", bot_module.CREATE_EDIT_VALUE),
+                ("🗑 Очистить примечание", bot_module.CREATE_EDIT_SELECT),
+                ("✅ К подтверждению", CONFIRM),
+            ]:
+                await app.process_update(send(text))
+                assert app.user_data[123]["_step"] == expected_step, text
+            assert app.user_data[123]["name"] == "Кирпич"
+            assert app.user_data[123]["quantity"] == "2.5"
+            assert app.user_data[123]["notes"] == ""
+            add_mock.assert_not_called()
+
             await app.process_update(send("✅ Подтвердить"))
 
             # Заявка сохранена ровно один раз, состояние завершено
             add_mock.assert_called_once()
+            assert add_mock.call_args.kwargs["quantity"] == 2.5
+            assert add_mock.call_args.kwargs["notes"] == ""
             assert "_flow" not in app.user_data[123]
             assert "_saving" not in app.user_data[123]
             clear_state.assert_called_once()
