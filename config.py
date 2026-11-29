@@ -148,9 +148,9 @@ def _default_db_path() -> str:
 DB_PATH = os.getenv("DB_PATH", _default_db_path())
 
 # ===== REPORTS =====
-OVERDUE_DAYS = int(os.getenv("OVERDUE_DAYS", 3))
-REPORT_HOUR = int(os.getenv("REPORT_HOUR", 9))
-REPORT_MINUTE = int(os.getenv("REPORT_MINUTE", 0))
+OVERDUE_DAYS = int(os.getenv("OVERDUE_DAYS", "3"))
+REPORT_HOUR = int(os.getenv("REPORT_HOUR", "9"))
+REPORT_MINUTE = int(os.getenv("REPORT_MINUTE", "0"))
 REPORT_FILE_NAME = "report.txt"
 
 # ===== PROXY =====
